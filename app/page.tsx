@@ -1,10 +1,11 @@
 'use client';
 
-import { useState, useTransition, useEffect } from 'react';
-import { searchTools, Tool, getCategories, getTools } from '@/app/actions/search';
+import { useState, useTransition, useEffect, useRef } from 'react';
+import { searchTools, refineSearch, getQueryUnderstanding, Tool, getCategories, getTools } from '@/app/actions/search';
+import { getBrowserEmbedding } from '@/utils/embedding';
 import { Input } from '@/components/ui/input';
 import { ToolCard } from '@/components/ToolCard';
-import { Sparkles, Loader2, X, Search } from 'lucide-react';
+import { Sparkles, Loader2, X, Search, Wand2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 export default function Home() {
@@ -14,6 +15,9 @@ export default function Home() {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [isPending, startTransition] = useTransition();
   const [isSearching, setIsSearching] = useState(false);
+  const [isRefining, setIsRefining] = useState(false);
+  const [refined, setRefined] = useState(false);
+  const runIdRef = useRef(0);
 
   // Initial Load
   useEffect(() => {
@@ -35,23 +39,81 @@ export default function Home() {
   }, []);
 
   const handleSearch = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      if (!query.trim()) {
-        loadCategory('All');
-        return;
-      }
-      setIsSearching(true);
-      startTransition(async () => {
-        const tools = await searchTools(query);
-        setResults(tools);
-      });
+    if (e.key !== 'Enter') return;
+
+    if (!query.trim()) {
+      loadCategory('All');
+      return;
     }
+
+    const currentRun = ++runIdRef.current;
+    const q = query.trim();
+    setIsSearching(true);
+    setIsRefining(false);
+    setRefined(false);
+
+    startTransition(async () => {
+      // Phase 1 (fast): embed in the browser, then hybrid-search immediately
+      let embedding: number[] = [];
+      try {
+        embedding = await getBrowserEmbedding(q);
+      } catch (eb) {
+        console.error('Browser embedding failed:', eb);
+      }
+
+      let instant: Tool[] = [];
+      if (embedding.length > 0) {
+        try {
+          instant = await searchTools(q, embedding);
+        } catch (es) {
+          console.error('Hybrid search failed:', es);
+        }
+      }
+      if (runIdRef.current !== currentRun) return;
+      if (instant.length > 0) {
+        setResults(instant);
+        setIsSearching(false);
+      }
+
+      // Phase 2 (progressive): LLM understands + reranks
+      setIsRefining(true);
+      try {
+        // Server expands the query (Cerebras); we embed the expanded text here
+        // in the browser so the server never loads an embedding model.
+        const expandedQuery = await getQueryUnderstanding(q);
+        let expandedEmbedding: number[] = [];
+        try {
+          expandedEmbedding = await getBrowserEmbedding(expandedQuery);
+        } catch (eb2) {
+          console.error('Browser embedding (expanded) failed:', eb2);
+        }
+        let refinedTools: Tool[] = [];
+        if (expandedEmbedding.length > 0) {
+          refinedTools = await refineSearch(q, expandedEmbedding, expandedQuery);
+        }
+        if (runIdRef.current !== currentRun) return;
+        if (refinedTools.length > 0) {
+          setResults(refinedTools);
+          setRefined(true);
+        }
+      } catch (er) {
+        console.error('Refine failed:', er);
+      } finally {
+        if (runIdRef.current === currentRun) {
+          setIsRefining(false);
+          setIsSearching(false);
+        }
+      }
+    });
   };
 
   const loadCategory = async (cat: string) => {
     setSelectedCategory(cat);
-    setQuery(''); // Clear search when picking category
+    setQuery('');
+    runIdRef.current += 1;
     setIsSearching(false);
+    setIsRefining(false);
+    setRefined(false);
 
     const tools = await getTools(cat);
     setResults(tools);
@@ -59,6 +121,10 @@ export default function Home() {
 
   const clearSearch = () => {
     setQuery('');
+    runIdRef.current += 1;
+    setIsSearching(false);
+    setIsRefining(false);
+    setRefined(false);
     loadCategory('All');
   };
 
@@ -143,12 +209,26 @@ export default function Home() {
             <div className="animate-in fade-in slide-in-from-bottom-4 duration-700">
               <div className="flex items-center justify-between mb-6 px-2">
                 <h2 className="text-xl font-bold text-gray-900">
-                  {isSearching ? 'Search Results' : (selectedCategory === 'All' ? 'All Tools' : `${selectedCategory}`)}
+                  {isSearching || isRefining ? (
+                    <span className="inline-flex items-center gap-2">
+                      {refined ? 'Results (AI Refined)' : 'Search Results'}
+                      {(isRefining || isSearching) && <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />}
+                    </span>
+                  ) : (
+                    selectedCategory === 'All' ? 'All Tools' : selectedCategory
+                  )}
                 </h2>
                 <span className="text-sm text-gray-500 bg-white px-3 py-1 rounded-full border border-gray-200">
                   {results.length} tools
                 </span>
               </div>
+
+              {isRefining && (
+                <div className="mb-5 flex items-center gap-2 rounded-xl border border-indigo-100 bg-indigo-50/60 px-4 py-3 text-sm text-indigo-800">
+                  <Wand2 className="h-4 w-4 shrink-0" />
+                  Refining results with AI so the best matches surface first...
+                </div>
+              )}
 
               {results.length === 0 ? (
                 <div className="text-center py-20 bg-white rounded-3xl border border-dashed border-gray-200">

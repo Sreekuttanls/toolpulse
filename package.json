@@ -6,7 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "ingest": "bun ingest_data.ts",
+    "reembed": "bun reembed.ts",
+    "verify": "bun verify_db.ts",
+    "verify-reembed": "bun verify_reembed.ts"
   },
   "dependencies": {
     "@huggingface/jinja": "^0.5.5",

@@ -1,6 +1,5 @@
-import Link from "next/link";
 import { Tool } from "@/app/actions/search";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Sparkles } from "lucide-react";
 
 export function ToolCard({ tool }: { tool: Tool }) {
     // Truncate description slightly if needed
@@ -28,6 +27,12 @@ export function ToolCard({ tool }: { tool: Tool }) {
                 <p className="mt-2 text-sm text-gray-500 leading-relaxed">
                     {desc}
                 </p>
+                {tool.matchReason && (
+                    <p className="mt-3 inline-flex items-start gap-1.5 rounded-lg bg-indigo-50 px-3 py-2 text-xs text-indigo-700 ring-1 ring-inset ring-indigo-100">
+                        <Sparkles className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{tool.matchReason}</span>
+                    </p>
+                )}
             </div>
             <div className="mt-4 flex items-center text-xs font-medium text-gray-400 group-hover:text-indigo-500">
                 Visit Website <ExternalLink className="ml-1 h-3 w-3" />

@@ -2,19 +2,20 @@
 
 import { pipeline } from '@huggingface/transformers';
 import { supabase } from '@/utils/supabase/client';
+import { enrichTool } from '@/utils/cerebras';
+import { buildSearchText } from '@/utils/enrich';
 import { revalidatePath } from 'next/cache';
 
-// Singleton for the embedding model
-let generateEmbedding: any = null;
+type PipeFn = (text: string, options?: { pooling?: string; normalize?: boolean }) => Promise<{ data: ArrayLike<number> }>;
 
 async function getEmbedding(text: string) {
     console.log('Generating embedding for submission...');
     try {
-        const pipe = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', {
+        const pipe = (await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', {
             device: 'cpu',
             // Vercel file system is read-only except for /tmp
             cache_dir: '/tmp'
-        });
+        } as never)) as unknown as PipeFn;
         const output = await pipe(text, { pooling: 'mean', normalize: true });
         console.log('Embedding generated successfully');
         return Array.from(output.data);
@@ -41,7 +42,7 @@ function extractNameFromUrl(url: string): string {
         const namePart = hostname.split('.')[0];
         // Capitalize first letter
         return namePart.charAt(0).toUpperCase() + namePart.slice(1);
-    } catch (e) {
+    } catch {
         return 'Untitled Tool';
     }
 }
@@ -64,8 +65,16 @@ export async function submitTool(prevState: SubmitState, formData: FormData): Pr
     }
 
     try {
-        // 3. Generate Embedding
-        const embedding = await getEmbedding(description);
+        // 3. Generate Embedding from enriched search text
+        // Try LLM enrichment (best-effort; degrade gracefully if it fails)
+        let enrichment = null;
+        try {
+            enrichment = await enrichTool(name, tagline || '', description);
+        } catch (err) {
+            console.error('Enrichment failed, using raw text:', err);
+        }
+        const searchText = buildSearchText(name, tagline || '', description, enrichment);
+        const embedding = await getEmbedding(searchText);
 
         // 4. Process Categories
         // Split by comma if provided, else default to 'Uncategorized'
@@ -73,13 +82,17 @@ export async function submitTool(prevState: SubmitState, formData: FormData): Pr
             ? categoryStr.split(',').map(c => c.trim()).filter(c => c.length > 0)
             : [];
 
+        // Merge LLM-derived categories when present
+        const enrichedCategories = [...new Set([...categories, ...(enrichment?.categories ?? [])])].slice(0, 10);
+
         // 5. Insert into Supabase
         const { error } = await supabase.from('tools').insert({
             name,
             website_url: url,
             description,
             tagline: tagline || description.substring(0, 100), // Fallback tagline
-            categories: categories,
+            categories: enrichedCategories,
+            search_text: searchText, // Enriched search material
             embedding: embedding, // Vector data
             created_at: new Date().toISOString()
         });

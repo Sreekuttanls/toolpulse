@@ -1,34 +1,8 @@
 'use server';
 
-import { pipeline } from '@huggingface/transformers';
 import { supabase } from '@/utils/supabase/client';
-
-// Singleton for the model to avoid reloading on every request
-let generateEmbedding: any = null;
-
-async function getEmbedding(text: string) {
-    if (!generateEmbedding) {
-        console.log('Initializing Embedding Model on Server...');
-        try {
-            // Ensure "sharp" is available in "next.config.ts" external packages
-            const pipe = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', {
-                // Explicitly use CPU to avoid potential GPU/WASM confusions in serverless
-                device: 'cpu',
-                // Vercel file system is read-only except for /tmp
-                cache_dir: '/tmp'
-            });
-            generateEmbedding = async (t: string) => {
-                const output = await pipe(t, { pooling: 'mean', normalize: true });
-                return Array.from(output.data);
-            };
-            console.log('Model initialized successfully');
-        } catch (error) {
-            console.error('Failed to initialize embedding model:', error);
-            throw error;
-        }
-    }
-    return await generateEmbedding(text);
-}
+import { understandQuery, rerankResults } from '@/utils/cerebras';
+import type { QueryUnderstanding } from '@/utils/cerebras';
 
 export interface Tool {
     id: string;
@@ -36,8 +10,22 @@ export interface Tool {
     tagline: string | null;
     description: string;
     website_url: string;
+    search_text: string | null;
+    similarity?: number;
+    matchReason?: string;
+}
+
+interface HybridRow {
+    id: string;
+    name: string;
+    tagline: string | null;
+    description: string;
+    website_url: string;
+    search_text: string | null;
     similarity?: number;
 }
+
+const HYBRID_MATCH_COUNT = 20;
 
 // Broad Category Mapping
 const CATEGORY_GROUPS: Record<string, string[]> = {
@@ -71,7 +59,7 @@ const CATEGORY_GROUPS: Record<string, string[]> = {
     ],
     "Finance & HR": [
         "Ai ACCOUNTING", "Finance", "For Invoicing and collecting payments",
-        "Global Payroll", "HR", "Payment gateway above stripe for ai startups",
+        "Global Payroll", "HR", "Pyament gateway above stripe for ai startups",
         "Payments", "Intelligent forms for hiring"
     ],
     "Support": [
@@ -81,26 +69,126 @@ const CATEGORY_GROUPS: Record<string, string[]> = {
     ]
 };
 
-export async function searchTools(query: string): Promise<Tool[]> {
+// Hybrid semantic + keyword retrieval using the browser-supplied embedding.
+// Returns up to `matchCount` raw candidates for the rerank pass to refine.
+export async function searchTools(query: string, embedding: number[], matchCount = HYBRID_MATCH_COUNT): Promise<Tool[]> {
     if (!query.trim()) return [];
 
     try {
-        const embedding = await getEmbedding(query);
-
-        const { data, error } = await supabase.rpc('match_tools', {
+        const { data, error } = await supabase.rpc('match_tools_hybrid', {
             query_embedding: embedding,
+            query_text: query,
             match_threshold: 0.3,
-            match_count: 10
+            match_count: matchCount
         });
 
         if (error) {
-            console.error('Supabase RPC Error:', error);
-            throw new Error(error.message);
+            console.error('Hybrid RPC Error:', error);
+            // Fallback to the original vector-only matcher
+            const { data: fallback, error: fallbackError } = await supabase.rpc('match_tools', {
+                query_embedding: embedding,
+                match_threshold: 0.3,
+                match_count: matchCount
+            });
+            if (fallbackError) {
+                console.error('Fallback RPC Error:', fallbackError);
+                return [];
+            }
+            return (fallback || []).map((t: Record<string, unknown>) => ({ ...t, search_text: null }));
         }
 
-        return data || [];
+        return (data || []) as Tool[];
     } catch (err) {
         console.error('Search Action Error:', err);
+        return [];
+    }
+}
+
+// Builds the expanded query text from Cerebras understanding (falls back to the
+// raw query). The client embeds the expanded text in the browser.
+function buildEnhancedQuery(query: string, understanding: QueryUnderstanding | null): string {
+    if (understanding && (understanding.rewritten_query || understanding.hyde_description)) {
+        return [
+            understanding.rewritten_query,
+            understanding.hyde_description,
+            ...(understanding.keywords || []),
+            ...(understanding.synonyms || [])
+        ].filter(Boolean).join(' ');
+    }
+    return query;
+}
+
+// Server action: LLM understands the query and returns its expanded form. The
+// client embeds the expanded text in the browser, then calls refineSearch.
+export async function getQueryUnderstanding(query: string): Promise<string> {
+    if (!query.trim()) return '';
+    try {
+        const understanding = await understandQuery(query);
+        return buildEnhancedQuery(query, understanding);
+    } catch (err) {
+        console.error('Query understanding failed:', err);
+        return query;
+    }
+}
+
+// Stage 2 refinement: LLM understands the query, reranks candidates — producing
+// ordered results with per-tool match reasons. The embedding for the expanded
+// query is computed in the browser (never on the server), so no model load here.
+// Degrades to plain hybrid candidates if Cerebras is unavailable.
+export async function refineSearch(
+    query: string,
+    embedding: number[],
+    queryText: string,
+    matchCount = HYBRID_MATCH_COUNT
+): Promise<Tool[]> {
+    if (!query.trim()) return [];
+
+    try {
+        let candidates: HybridRow[] = [];
+        const { data, error } = await supabase.rpc('match_tools_hybrid', {
+            query_embedding: embedding,
+            query_text: queryText || query,
+            match_threshold: 0.3,
+            match_count: matchCount
+        });
+        if (error) {
+            const { data: fallback } = await supabase.rpc('match_tools', {
+                query_embedding: embedding,
+                match_threshold: 0.3,
+                match_count: matchCount
+            });
+            candidates = (fallback || []) as HybridRow[];
+        } else {
+            candidates = (data || []) as HybridRow[];
+        }
+
+        // Only rerank when we have candidates worth spending tokens on
+        if (candidates.length > 1) {
+            const ranked = await rerankResults(query, candidates.map((c) => ({
+                id: c.id,
+                name: c.name,
+                tagline: c.tagline,
+                description: c.description
+            })));
+
+            if (ranked && ranked.length > 0) {
+                const reasonMap = new Map(ranked.map((r) => [r.id, r.reason]));
+                const ordered = ranked
+                    .map((r) => candidates.find((c) => c.id === r.id))
+                    .filter((c): c is HybridRow => !!c);
+                if (ordered.length > 0) {
+                    return ordered.map((c) => ({
+                        ...c,
+                        matchReason: reasonMap.get(c.id)
+                    }));
+                }
+            }
+        }
+
+        // Cerebras unavailable or returned no ranking → return raw hybrids
+        return candidates.slice(0, 10).map((c) => ({ ...c }));
+    } catch (err) {
+        console.error('Refine Search Error:', err);
         return [];
     }
 }

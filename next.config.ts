@@ -20,7 +20,6 @@ const nextConfig: NextConfig = {
 
   // Silence Turbopack error by providing empty config (allows Webpack fallback/coexistence)
   // This is required because we provide a custom 'webpack' function below.
-  // @ts-ignore - The type definition might not be updated yet for this specific key in all versions
   turbopack: {},
 
   webpack: (config) => {
