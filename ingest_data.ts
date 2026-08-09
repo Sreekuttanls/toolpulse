@@ -14,6 +14,9 @@ const supabaseUrl = env['NEXT_PUBLIC_SUPABASE_URL'];
 const supabaseKey = env['NEXT_PUBLIC_SUPABASE_ANON_KEY'];
 const cerebrasKey = env['CEREBRAS_API_KEY'];
 const cerebrasModel = env['CEREBRAS_MODEL'] || 'gpt-oss-120b';
+const cerebrasEffort = (env['CEREBRAS_REASONING_EFFORT'] || 'low') as 'none' | 'low' | 'medium' | 'high';
+const cerebrasSeed = Number(env['CEREBRAS_SEED'] || '42');
+const cerebrasTemperature = Number(env['CEREBRAS_TEMPERATURE'] || '0.1');
 
 if (!supabaseUrl || !supabaseKey) {
     console.error('Missing environment variables. Please check .env.local');
@@ -45,9 +48,11 @@ async function enrichWithLLM(name: string, tagline: string, description: string)
     try {
         const response = await cerebras.chat.completions.create({
             model: cerebrasModel,
-            temperature: 0.1,
+            temperature: cerebrasTemperature,
             max_tokens: 600,
+            seed: stableSeed(name),
             response_format: { type: 'json_object' },
+            reasoning_effort: cerebrasEffort,
             messages: [
                 {
                     role: 'system',
@@ -92,6 +97,16 @@ function buildSearchText(name: string, tagline: string, description: string, enr
         );
     }
     return parts.filter(Boolean).join(' ').slice(0, 2000);
+}
+
+// Stable, input-derived seed (mirrors utils/cerebras.ts) so identical inputs
+// produce identical JSON while different inputs vary.
+function stableSeed(text: string): number {
+    let h = 0;
+    for (let i = 0; i < text.length; i++) {
+        h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
+    }
+    return (Math.abs(h) ^ cerebrasSeed) % 2147483647;
 }
 
 async function parseAndIngest() {
