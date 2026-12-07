@@ -1,7 +1,7 @@
-import { enrichTool, Enrichment } from '@/utils/cerebras';
+import { enrichTool, Enrichment } from '@/utils/llm';
 
 // Builds the enriched search-text string used for hybrid keyword matching and
-// embedding. Always falls back gracefully to the raw text if Cerebras is
+// embedding. Always falls back gracefully to the raw text if the AI service is
 // unavailable so ingest/submission never hard-fails.
 export function buildSearchText(name: string, tagline: string, description: string, enrichment: Enrichment | null): string {
     const parts = [name, tagline, description];

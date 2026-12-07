@@ -1,5 +1,4 @@
 import { pipeline } from '@huggingface/transformers';
-import { OpenAI } from 'openai';
 import { connect, loadEnv, toVector } from './script_db';
 
 // Re-embeds all existing tools with LLM-enriched search_text.
@@ -7,15 +6,10 @@ import { connect, loadEnv, toVector } from './script_db';
 // Run: bun reembed.ts
 
 const env = loadEnv();
-const cerebrasKey = env['CEREBRAS_API_KEY'];
-const cerebrasModel = env['CEREBRAS_MODEL'] || 'gpt-oss-120b';
-const cerebrasEffort = (env['CEREBRAS_REASONING_EFFORT'] || 'low') as 'none' | 'low' | 'medium' | 'high';
-const cerebrasSeed = Number(env['CEREBRAS_SEED'] || '42');
-const cerebrasTemperature = Number(env['CEREBRAS_TEMPERATURE'] || '0.1');
-
+// Imported after loadEnv() so utils/llm.ts sees OPENAI_* from .env.local
+const { enrichTool } = await import('./utils/llm');
+const { buildSearchText } = await import('./utils/enrich');
 const sql = connect(env);
-const cerebras = cerebrasKey ? new OpenAI({ apiKey: cerebrasKey, baseURL: 'https://api.cerebras.ai/v1' }) : null;
-
 let generateEmbedding: EmbedFn | null = null;
 
 type EmbedFn = (text: string) => Promise<number[]>;
@@ -31,49 +25,6 @@ async function initModel() {
     console.log('Model loaded!');
 }
 
-async function enrichWithLLM(name: string, tagline: string, description: string) {
-    if (!cerebras) return null;
-    try {
-        const response = await cerebras.chat.completions.create({
-            model: cerebrasModel,
-            temperature: cerebrasTemperature,
-            max_tokens: 600,
-            seed: stableSeed(name),
-            response_format: { type: 'json_object' },
-            reasoning_effort: cerebrasEffort,
-            messages: [
-                {
-                    role: 'system',
-                    content: `You extract search metadata for a developer tool directory.
-Given a tool's name, tagline and description, return JSON with exactly these keys:
-{
-  "categories": ["1-3", "broad", "categories"],
-  "tags": ["6-10", "specific", "feature", "or", "domain", "tags"],
-  "aliases": ["alternative", "names", "or", "ways", "people", "refer", "to", "it"],
-  "search_terms": ["phrases", "someone", "would", "search", "to", "find", "this"]
-}
-The tags and search_terms must surface implicit capabilities not literally stated (e.g. a "canvas for agents" should also produce "code editor", "ai designer", "designer for agents").
-Return ONLY valid JSON.`
-                },
-                { role: 'user', content: `Name: ${name}\nTagline: ${tagline || ''}\nDescription: ${description}` }
-            ]
-        });
-        const content = response.choices?.[0]?.message?.content;
-        if (!content) return null;
-        return JSON.parse(content) as EnrichedTool;
-    } catch (err) {
-        console.error('Cerebras enrichment failed for ' + name + ':', err);
-        return null;
-    }
-}
-
-interface EnrichedTool {
-    categories?: string[];
-    tags?: string[];
-    aliases?: string[];
-    search_terms?: string[];
-}
-
 interface ToolRow {
     id: string;
     name: string | null;
@@ -81,28 +32,6 @@ interface ToolRow {
     description: string | null;
     search_text: string | null;
     categories: string[] | null;
-}
-
-function buildSearchText(name: string, tagline: string, description: string, enrichment: EnrichedTool | null): string {
-    const parts = [name, tagline, description];
-    if (enrichment) {
-        parts.push(
-            ...(enrichment.categories || []),
-            ...(enrichment.search_terms || []),
-            ...(enrichment.tags || []),
-            ...(enrichment.aliases || [])
-        );
-    }
-    return parts.filter(Boolean).join(' ').slice(0, 2000);
-}
-
-// Stable, input-derived seed (mirrors utils/cerebras.ts).
-function stableSeed(text: string): number {
-    let h = 0;
-    for (let i = 0; i < text.length; i++) {
-        h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
-    }
-    return (Math.abs(h) ^ cerebrasSeed) % 2147483647;
 }
 
 async function main() {
@@ -128,7 +57,7 @@ async function main() {
         console.log(`Enriching: ${name}`);
 
         try {
-            const enrichment = await enrichWithLLM(name, tagline, description);
+            const enrichment = await enrichTool(name, tagline, description);
             const searchText = buildSearchText(name, tagline, description, enrichment);
             const embedding = await generateEmbedding!(searchText);
 

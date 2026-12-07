@@ -1,70 +1,57 @@
 import OpenAI from 'openai';
 
 // --- Centralized model & inference tuning -------------------------------
-// All Cerebras calls go through completeJSON, so these env vars (or the
+// All OpenAI calls go through completeJSON, so these env vars (or the
 // defaults below) control every request. Override in .env.local / Vercel.
-export const CEREBRAS_MODEL = process.env.CEREBRAS_MODEL || 'gpt-oss-120b';
-// gpt-oss-120b supports reasoning_effort: 'none' | 'low' | 'medium' | 'high'.
-export const CEREBRAS_REASONING_EFFORT = (process.env.CEREBRAS_REASONING_EFFORT || 'medium') as 'none' | 'low' | 'medium' | 'high';
-export const CEREBRAS_SEED = Number(process.env.CEREBRAS_SEED || '42');
-const DEFAULT_TEMPERATURE = Number(process.env.CEREBRAS_TEMPERATURE || '0.1');
+export const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o';
+export const OPENAI_SEED = Number(process.env.OPENAI_SEED || '42');
+const DEFAULT_TEMPERATURE = Number(process.env.OPENAI_TEMPERATURE || '0.1');
 
 let client: OpenAI | null = null;
 
 function getClient(): OpenAI | null {
-    const apiKey = process.env.CEREBRAS_API_KEY;
+    const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) {
-        console.warn('CEREBRAS_API_KEY is not set; Cerebras features disabled.');
+        console.warn('OPENAI_API_KEY is not set; AI features disabled (search falls back to plain results).');
         return null;
     }
     if (!client) {
-        client = new OpenAI({
-            apiKey,
-            baseURL: 'https://api.cerebras.ai/v1',
-        });
+        client = new OpenAI({ apiKey });
     }
     return client;
 }
 
 type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
-type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
-
 interface CompletionOptions {
     maxTokens?: number;
     // Stable per-input seed so identical inputs produce identical JSON, while
     // different inputs vary (avoids cross-request surprises).
     seed?: number;
-    reasoningEffort?: ReasoningEffort;
 }
 
-// Structured JSON output helper. Seeded + low temperature for determinism,
-// with optional per-call reasoning effort so we can spend more inference on
-// the quality-critical paths (query understanding, reranking) and less on
-// bulk ingest enrichment.
+// Structured JSON output helper. Seeded + low temperature for determinism.
 async function completeJSON<T>(messages: ChatMessage[], options: CompletionOptions = {}): Promise<T | null> {
     const c = getClient();
     if (!c) return null;
     const {
         maxTokens = 800,
-        seed = CEREBRAS_SEED,
-        reasoningEffort = CEREBRAS_REASONING_EFFORT,
+        seed = OPENAI_SEED,
     } = options;
     try {
         const response = await c.chat.completions.create({
-            model: CEREBRAS_MODEL,
+            model: OPENAI_MODEL,
             messages,
             temperature: DEFAULT_TEMPERATURE,
-            max_tokens: maxTokens,
+            max_completion_tokens: maxTokens,
             seed,
             response_format: { type: 'json_object' },
-            reasoning_effort: reasoningEffort,
         });
         const content = response.choices?.[0]?.message?.content;
         if (!content) return null;
         return JSON.parse(content) as T;
     } catch (err) {
-        console.error('Cerebras completion error:', err);
+        console.error('OpenAI completion error:', err);
         return null;
     }
 }
@@ -97,8 +84,7 @@ Return ONLY valid JSON.`;
             { role: 'system', content: system },
             { role: 'user', content: query },
         ],
-        // Quality-critical: spend reasoning budget here.
-        { seed: stableSeed(query), reasoningEffort: 'high' }
+        { seed: stableSeed(query) }
     );
 }
 
@@ -127,7 +113,7 @@ Return ONLY valid JSON. Do not invent tool ids.`;
             { role: 'system', content: system },
             { role: 'user', content: `Candidate tools:\n${list}` },
         ],
-        { maxTokens: 1200, seed: stableSeed(query), reasoningEffort: 'high' }
+        { maxTokens: 1200, seed: stableSeed(query) }
     ).then((r) => r?.ranked ?? null);
 }
 
@@ -159,8 +145,7 @@ Return ONLY valid JSON.`;
                 content: `Name: ${name}\nTagline: ${tagline || ''}\nDescription: ${description}`,
             },
         ],
-        // Bulk ingest path: lean reasoning keeps throughput high.
-        { maxTokens: 600, seed: stableSeed(name), reasoningEffort: 'low' }
+        { maxTokens: 600, seed: stableSeed(name) }
     );
 }
 
@@ -171,5 +156,5 @@ function stableSeed(text: string): number {
     for (let i = 0; i < text.length; i++) {
         h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
     }
-    return (Math.abs(h) ^ CEREBRAS_SEED) % 2147483647;
+    return (Math.abs(h) ^ OPENAI_SEED) % 2147483647;
 }
