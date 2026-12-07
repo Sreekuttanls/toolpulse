@@ -2,7 +2,7 @@
 
 import { pipeline } from '@huggingface/transformers';
 import { sql, toVector } from '@/utils/db';
-import { enrichTool } from '@/utils/cerebras';
+import { enrichTool } from '@/utils/llm';
 import { buildSearchText } from '@/utils/enrich';
 import { revalidatePath } from 'next/cache';
 

@@ -78,7 +78,7 @@ export default function Home() {
       // Phase 2 (progressive): LLM understands + reranks
       setIsRefining(true);
       try {
-        // Server expands the query (Cerebras); we embed the expanded text here
+        // Server expands the query (LLM); we embed the expanded text here
         // in the browser so the server never loads an embedding model.
         const expandedQuery = await getQueryUnderstanding(q);
         let expandedEmbedding: number[] = [];

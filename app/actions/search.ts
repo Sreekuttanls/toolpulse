@@ -1,8 +1,8 @@
 'use server';
 
 import { sql, toVector } from '@/utils/db';
-import { understandQuery, rerankResults } from '@/utils/cerebras';
-import type { QueryUnderstanding } from '@/utils/cerebras';
+import { understandQuery, rerankResults } from '@/utils/llm';
+import type { QueryUnderstanding } from '@/utils/llm';
 
 export interface Tool {
     id: string;
@@ -106,7 +106,7 @@ export async function searchTools(query: string, embedding: number[], matchCount
     }
 }
 
-// Builds the expanded query text from Cerebras understanding (falls back to the
+// Builds the expanded query text from the LLM understanding (falls back to the
 // raw query). The client embeds the expanded text in the browser.
 function buildEnhancedQuery(query: string, understanding: QueryUnderstanding | null): string {
     if (understanding && (understanding.rewritten_query || understanding.hyde_description)) {
@@ -136,7 +136,7 @@ export async function getQueryUnderstanding(query: string): Promise<string> {
 // Stage 2 refinement: LLM understands the query, reranks candidates — producing
 // ordered results with per-tool match reasons. The embedding for the expanded
 // query is computed in the browser (never on the server), so no model load here.
-// Degrades to plain hybrid candidates if Cerebras is unavailable.
+// Degrades to plain hybrid candidates if the AI service is unavailable.
 export async function refineSearch(
     query: string,
     embedding: number[],
@@ -177,7 +177,7 @@ export async function refineSearch(
             }
         }
 
-        // Cerebras unavailable or returned no ranking → return raw hybrids
+        // LLM unavailable or returned no ranking → return raw hybrids
         return candidates.slice(0, 10).map((c) => ({ ...c }));
     } catch (err) {
         console.error('Refine Search Error:', err);

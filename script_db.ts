@@ -5,7 +5,7 @@ import path from 'path';
 
 export function loadEnv(): Record<string, string> {
     const envFile = fs.readFileSync(path.join(__dirname, '.env.local'), 'utf8');
-    return Object.fromEntries(
+    const env: Record<string, string> = Object.fromEntries(
         envFile
             .split('\n')
             .filter((l) => l.trim() && !l.startsWith('#'))
@@ -14,6 +14,9 @@ export function loadEnv(): Record<string, string> {
                 return [line.slice(0, i).trim(), line.slice(i + 1).trim()];
             })
     );
+    // Shared helpers (utils/llm.ts) read process.env
+    for (const [k, v] of Object.entries(env)) if (!(k in process.env)) process.env[k] = v;
+    return env;
 }
 
 export function connect(env = loadEnv()) {

@@ -2,6 +2,7 @@
 
 Search engine for software tools. Next.js app on Vercel, with a Neon Postgres database
 (pgvector for meaning-based search, pg_trgm for keyword matching).
+Smart search (query rewriting, re-ranking, tool enrichment) uses OpenAI (`gpt-4o` by default, set with `OPENAI_MODEL`).
 
 ## Setup
 
