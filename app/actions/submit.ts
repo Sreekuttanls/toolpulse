@@ -1,7 +1,7 @@
 'use server';
 
 import { pipeline } from '@huggingface/transformers';
-import { supabase } from '@/utils/supabase/client';
+import { sql, toVector } from '@/utils/db';
 import { enrichTool } from '@/utils/cerebras';
 import { buildSearchText } from '@/utils/enrich';
 import { revalidatePath } from 'next/cache';
@@ -85,19 +85,22 @@ export async function submitTool(prevState: SubmitState, formData: FormData): Pr
         // Merge LLM-derived categories when present
         const enrichedCategories = [...new Set([...categories, ...(enrichment?.categories ?? [])])].slice(0, 10);
 
-        // 5. Insert into Supabase
-        const { error } = await supabase.from('tools').insert({
-            name,
-            website_url: url,
-            description,
-            tagline: tagline || description.substring(0, 100), // Fallback tagline
-            categories: enrichedCategories,
-            search_text: searchText, // Enriched search material
-            embedding: embedding, // Vector data
-            created_at: new Date().toISOString()
-        });
-
-        if (error) {
+        // 5. Insert into the database
+        try {
+            await sql.query(
+                `insert into tools (name, website_url, description, tagline, categories, search_text, embedding)
+                 values ($1, $2, $3, $4, $5::text[], $6, $7::vector)`,
+                [
+                    name,
+                    url,
+                    description,
+                    tagline || description.substring(0, 100), // Fallback tagline
+                    enrichedCategories,
+                    searchText,
+                    toVector(embedding)
+                ]
+            );
+        } catch (error) {
             console.error('Submission DB Error:', error);
             return { error: 'Failed to save tool. Please try again.' };
         }
