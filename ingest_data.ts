@@ -1,29 +1,18 @@
-import { createClient } from '@supabase/supabase-js';
 import { pipeline } from '@huggingface/transformers';
 import { OpenAI } from 'openai';
 import fs from 'fs';
 import path from 'path';
+import { connect, loadEnv, toVector } from './script_db';
 
 // Load environment variables from .env.local
-const envFile = fs.readFileSync(path.join(__dirname, '.env.local'), 'utf8');
-const env = Object.fromEntries(
-    envFile.split('\n').filter(Boolean).map(line => line.split('='))
-);
-
-const supabaseUrl = env['NEXT_PUBLIC_SUPABASE_URL'];
-const supabaseKey = env['NEXT_PUBLIC_SUPABASE_ANON_KEY'];
+const env = loadEnv();
 const cerebrasKey = env['CEREBRAS_API_KEY'];
 const cerebrasModel = env['CEREBRAS_MODEL'] || 'gpt-oss-120b';
 const cerebrasEffort = (env['CEREBRAS_REASONING_EFFORT'] || 'low') as 'none' | 'low' | 'medium' | 'high';
 const cerebrasSeed = Number(env['CEREBRAS_SEED'] || '42');
 const cerebrasTemperature = Number(env['CEREBRAS_TEMPERATURE'] || '0.1');
 
-if (!supabaseUrl || !supabaseKey) {
-    console.error('Missing environment variables. Please check .env.local');
-    process.exit(1);
-}
-
-const supabase = createClient(supabaseUrl, supabaseKey);
+const sql = connect(env);
 const cerebras = cerebrasKey ? new OpenAI({ apiKey: cerebrasKey, baseURL: 'https://api.cerebras.ai/v1' }) : null;
 
 // Path to the markdown file
@@ -163,19 +152,15 @@ async function parseAndIngest() {
                 const searchText = buildSearchText(name, '', description, enrichment);
                 const embedding = await generateEmbedding!(searchText);
 
-                const { error } = await supabase.from('tools').insert({
-                    name: name,
-                    website_url: url,
-                    description: description,
-                    categories: [currentCategory],
-                    search_text: searchText,
-                    embedding: embedding
-                });
-
-                if (error) {
-                    console.error(`Error inserting ${name}:`, error.message);
-                } else {
+                try {
+                    await sql.query(
+                        `insert into tools (name, website_url, description, categories, search_text, embedding)
+                         values ($1, $2, $3, $4::text[], $5, $6::vector)`,
+                        [name, url, description, [currentCategory], searchText, toVector(embedding)]
+                    );
                     processedCount++;
+                } catch (error) {
+                    console.error(`Error inserting ${name}:`, error);
                 }
             } catch (err) {
                 console.error(`Failed to process ${name}:`, err);

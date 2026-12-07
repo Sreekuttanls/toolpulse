@@ -1,32 +1,19 @@
-import { createClient } from '@supabase/supabase-js';
 import { pipeline } from '@huggingface/transformers';
 import { OpenAI } from 'openai';
-import fs from 'fs';
-import path from 'path';
+import { connect, loadEnv, toVector } from './script_db';
 
 // Re-embeds all existing tools with LLM-enriched search_text.
 // Idempotent: skips rows that already have a non-empty search_text.
 // Run: bun reembed.ts
 
-const envFile = fs.readFileSync(path.join(__dirname, '.env.local'), 'utf8');
-const env = Object.fromEntries(
-    envFile.split('\n').filter(Boolean).map(line => line.split('='))
-);
-
-const supabaseUrl = env['NEXT_PUBLIC_SUPABASE_URL'];
-const supabaseKey = env['NEXT_PUBLIC_SUPABASE_ANON_KEY'];
+const env = loadEnv();
 const cerebrasKey = env['CEREBRAS_API_KEY'];
 const cerebrasModel = env['CEREBRAS_MODEL'] || 'gpt-oss-120b';
 const cerebrasEffort = (env['CEREBRAS_REASONING_EFFORT'] || 'low') as 'none' | 'low' | 'medium' | 'high';
 const cerebrasSeed = Number(env['CEREBRAS_SEED'] || '42');
 const cerebrasTemperature = Number(env['CEREBRAS_TEMPERATURE'] || '0.1');
 
-if (!supabaseUrl || !supabaseKey) {
-    console.error('Missing environment variables. Please check .env.local');
-    process.exit(1);
-}
-
-const supabase = createClient(supabaseUrl, supabaseKey);
+const sql = connect(env);
 const cerebras = cerebrasKey ? new OpenAI({ apiKey: cerebrasKey, baseURL: 'https://api.cerebras.ai/v1' }) : null;
 
 let generateEmbedding: EmbedFn | null = null;
@@ -122,26 +109,9 @@ async function main() {
     await initModel();
 
     console.log('Fetching tools...');
-    const all: ToolRow[] = [];
-    let from = 0;
-    const pageSize = 500;
-
-    // Paginate through all rows (max 1000 per query)
-    while (true) {
-        const { data, error } = await supabase
-            .from('tools')
-            .select('id, name, tagline, description, search_text, categories')
-            .order('created_at', { ascending: true })
-            .range(from, from + pageSize - 1);
-        if (error) {
-            console.error('Fetch error:', error);
-            process.exit(1);
-        }
-        if (!data || data.length === 0) break;
-        all.push(...data);
-        from += data.length;
-        if (data.length < pageSize) break;
-    }
+    const all = (await sql.query(
+        'select id, name, tagline, description, search_text, categories from tools order by created_at asc'
+    )) as ToolRow[];
 
     console.log(`Found ${all.length} tools.`);
 
@@ -164,17 +134,11 @@ async function main() {
 
             const mergedCategories = [...new Set([...(tool.categories || []), ...(enrichment?.categories || [])])].slice(0, 10);
 
-            const { error } = await supabase
-                .from('tools')
-                .update({ search_text: searchText, embedding: embedding, categories: mergedCategories })
-                .eq('id', tool.id);
-
-            if (error) {
-                console.error(`Update error for ${name}:`, error.message);
-                failed++;
-            } else {
-                processed++;
-            }
+            await sql.query(
+                'update tools set search_text = $1, embedding = $2::vector, categories = $3::text[] where id = $4',
+                [searchText, toVector(embedding), mergedCategories, tool.id]
+            );
+            processed++;
         } catch (err) {
             console.error(`Failed to process ${name}:`, err);
             failed++;

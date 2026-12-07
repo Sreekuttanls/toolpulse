@@ -1,6 +1,6 @@
 'use server';
 
-import { supabase } from '@/utils/supabase/client';
+import { sql, toVector } from '@/utils/db';
 import { understandQuery, rerankResults } from '@/utils/cerebras';
 import type { QueryUnderstanding } from '@/utils/cerebras';
 
@@ -69,35 +69,37 @@ const CATEGORY_GROUPS: Record<string, string[]> = {
     ]
 };
 
+// Calls the hybrid (semantic + keyword) search function in Postgres.
+async function matchHybrid(embedding: number[], queryText: string, matchCount: number): Promise<HybridRow[]> {
+    const rows = await sql.query(
+        'select * from match_tools_hybrid($1::vector, $2, $3, $4)',
+        [toVector(embedding), queryText, 0.3, matchCount]
+    );
+    return rows as HybridRow[];
+}
+
+// Fallback: vector-only matcher.
+async function matchVector(embedding: number[], matchCount: number): Promise<HybridRow[]> {
+    const rows = await sql.query(
+        'select * from match_tools($1::vector, $2, $3)',
+        [toVector(embedding), 0.3, matchCount]
+    );
+    return (rows as Record<string, unknown>[]).map((t) => ({ ...t, search_text: null })) as HybridRow[];
+}
+
 // Hybrid semantic + keyword retrieval using the browser-supplied embedding.
 // Returns up to `matchCount` raw candidates for the rerank pass to refine.
 export async function searchTools(query: string, embedding: number[], matchCount = HYBRID_MATCH_COUNT): Promise<Tool[]> {
     if (!query.trim()) return [];
 
     try {
-        const { data, error } = await supabase.rpc('match_tools_hybrid', {
-            query_embedding: embedding,
-            query_text: query,
-            match_threshold: 0.3,
-            match_count: matchCount
-        });
-
-        if (error) {
-            console.error('Hybrid RPC Error:', error);
+        try {
+            return (await matchHybrid(embedding, query, matchCount)) as Tool[];
+        } catch (err) {
+            console.error('Hybrid search error:', err);
             // Fallback to the original vector-only matcher
-            const { data: fallback, error: fallbackError } = await supabase.rpc('match_tools', {
-                query_embedding: embedding,
-                match_threshold: 0.3,
-                match_count: matchCount
-            });
-            if (fallbackError) {
-                console.error('Fallback RPC Error:', fallbackError);
-                return [];
-            }
-            return (fallback || []).map((t: Record<string, unknown>) => ({ ...t, search_text: null }));
+            return (await matchVector(embedding, matchCount)) as Tool[];
         }
-
-        return (data || []) as Tool[];
     } catch (err) {
         console.error('Search Action Error:', err);
         return [];
@@ -144,22 +146,12 @@ export async function refineSearch(
     if (!query.trim()) return [];
 
     try {
-        let candidates: HybridRow[] = [];
-        const { data, error } = await supabase.rpc('match_tools_hybrid', {
-            query_embedding: embedding,
-            query_text: queryText || query,
-            match_threshold: 0.3,
-            match_count: matchCount
-        });
-        if (error) {
-            const { data: fallback } = await supabase.rpc('match_tools', {
-                query_embedding: embedding,
-                match_threshold: 0.3,
-                match_count: matchCount
-            });
-            candidates = (fallback || []) as HybridRow[];
-        } else {
-            candidates = (data || []) as HybridRow[];
+        let candidates: HybridRow[];
+        try {
+            candidates = await matchHybrid(embedding, queryText || query, matchCount);
+        } catch (err) {
+            console.error('Hybrid search error (refine):', err);
+            candidates = await matchVector(embedding, matchCount);
         }
 
         // Only rerank when we have candidates worth spending tokens on
@@ -199,27 +191,23 @@ export async function getCategories(): Promise<string[]> {
 }
 
 export async function getTools(category?: string): Promise<Tool[]> {
-    console.log('Fetching tools for category:', category);
-    let query = supabase.from('tools').select('*');
-
-    if (category && category !== 'All') {
-        // If it's a Broad Category, look for overlap
-        const specificTags = CATEGORY_GROUPS[category];
-        if (specificTags) {
-            query = query.overlaps('categories', specificTags);
+    try {
+        let rows: unknown[];
+        if (category && category !== 'All') {
+            // Broad category: match any of its specific tags; otherwise match the exact tag
+            const tags = CATEGORY_GROUPS[category] ?? [category];
+            rows = await sql.query(
+                'select id, name, tagline, description, website_url, search_text from tools where categories && $1::text[] limit 50',
+                [tags]
+            );
         } else {
-            // Fallback
-            query = query.contains('categories', [category]);
+            rows = await sql.query(
+                'select id, name, tagline, description, website_url, search_text from tools limit 50'
+            );
         }
-    }
-
-    const { data, error } = await query.limit(50);
-
-    if (error) {
+        return rows as Tool[];
+    } catch (error) {
         console.error('Error fetching tools:', error);
         return [];
     }
-
-    console.log(`Fetched ${data?.length} tools`);
-    return data as Tool[];
 }
